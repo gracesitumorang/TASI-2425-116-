@@ -1,0 +1,484 @@
+import random
+import warnings
+
+import joblib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from scipy import stats
+from scipy.stats import pearsonr
+
+warnings.filterwarnings("ignore")
+
+# Analysis parameters and thresholds
+MIN_COUNT_THRESHOLD = (
+    4  # Minimum number of observations required for reliable statistics
+)
+MIN_SAMPLES_THRESHOLD = (
+    16  # Minimum number of samples required to calculate correlation
+)
+CORRELATION_THRESHOLD = (
+    0.25  # Correlation coefficient threshold for significant relationships
+)
+
+def check_and_transform_normality(
+    data,
+    column_name=None,
+    alpha=0.05,
+    apply_iqr=True,
+    iqr_multiplier=1.5,
+    plot=True,
+    verbose=True,
+):  # Added verbose parameter
+    """
+    Check normality of data, apply Box-Cox transformation if needed, and handle outliers using IQR method.
+
+    Parameters:
+    -----------
+    data : array-like or pandas Series
+        The data to analyze
+    column_name : str, optional
+        Name of the column (for labeling purposes)
+    alpha : float, default=0.05
+        Significance level for Shapiro-Wilk test
+    apply_iqr : bool, default=True
+        Whether to remove outliers using IQR method
+    iqr_multiplier : float, default=1.5
+        Multiplier for IQR bounds
+    plot : bool, default=True
+        Whether to display visualization plots
+    verbose : bool, default=True
+        Whether to print test results
+
+    Returns:
+    --------
+    dict
+        Contains:
+        - 'data': final data (original or transformed)
+        - 'lambda': transformation parameter (1 if no transformation)
+        - 'is_normal': boolean indicating if final data is normal
+        - 'p_value': p-value from final Shapiro-Wilk test
+        - 'removed_outliers': indices of removed outliers (if IQR applied)
+    """
+
+    if len(data) == 0:
+        raise ValueError("Input data cannot be empty")
+
+    # Convert to pandas Series if not already
+    if not isinstance(data, pd.Series):
+        data = pd.Series(data)
+
+    # Initialize results dictionary
+    results = {
+        "data": None,
+        "lambda": 1,
+        "is_normal": False,
+        "p_value": None,
+        "removed_outliers": [],
+    }
+
+    # Remove outliers if requested
+    if apply_iqr:
+        Q1 = data.quantile(0.25)
+        Q3 = data.quantile(0.75)
+        IQR = Q3 - Q1
+        lower_bound = Q1 - iqr_multiplier * IQR
+        upper_bound = Q3 + iqr_multiplier * IQR
+
+        # Store indices of outliers
+        outlier_mask = (data < lower_bound) | (data > upper_bound)
+        results["removed_outliers"] = data[outlier_mask].index
+
+        # Remove outliers
+        data = data[~outlier_mask]
+
+    # Check initial normality
+    stat, p_value = stats.shapiro(data)
+    initial_is_normal = p_value > alpha
+
+    if plot:
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
+
+        # Q-Q plot
+        stats.probplot(data, dist="norm", plot=ax1)
+        ax1.set_title(f"Q-Q Plot of Original Data (column '{column_name}')")
+
+        # Distribution plot
+        sns.histplot(data, kde=True, ax=ax2)
+        ax2.set_title(f"Distribution of Original Data (column '{column_name}')")
+
+        plt.tight_layout()
+        plt.show()
+
+    if verbose:  # Added condition for printing
+        print("Initial Shapiro-Wilk test results:")
+        print(f"Statistic: {stat:.4f}")
+        print(f"P-value: {p_value:.4f}")
+
+    # If data is already normal, return original data
+    if initial_is_normal:
+        results.update({"data": data, "is_normal": True, "p_value": p_value})
+        return results
+
+    # If data is not normal, apply Box-Cox transformation
+    # Ensure all values are positive for Box-Cox
+    if data.min() <= 0:
+        shift = abs(data.min()) + 1
+        data = data + shift
+    else:
+        shift = 0
+
+    try:
+        transformed_data, lambda_param = stats.boxcox(data)
+
+        # Check normality of transformed data
+        stat_trans, p_value_trans = stats.shapiro(transformed_data)
+        is_normal_trans = p_value_trans > alpha
+
+        if plot:
+            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
+
+            # Q-Q plot of transformed data
+            stats.probplot(transformed_data, dist="norm", plot=ax1)
+            ax1.set_title(f"Q-Q Plot of Transformed Data (column '{column_name}')")
+
+            # Distribution plot of transformed data
+            sns.histplot(transformed_data, kde=True, ax=ax2)
+            ax2.set_title(f"Distribution of Transformed Data (column '{column_name}')")
+
+            plt.tight_layout()
+            plt.show()
+
+        if verbose:  # Added condition for printing
+            print("\nShapiro-Wilk test results after Box-Cox transformation:")
+            print(f"Statistic: {stat_trans:.4f}")
+            print(f"P-value: {p_value_trans:.4f}")
+            print(f"Lambda parameter: {lambda_param:.4f}")
+
+        # Update results with transformed data if it improved normality
+        if is_normal_trans or p_value_trans > p_value:
+            results.update(
+                {
+                    "data": transformed_data,
+                    "lambda": lambda_param,
+                    "is_normal": is_normal_trans,
+                    "p_value": p_value_trans,
+                }
+            )
+        else:
+            results.update({"data": data, "is_normal": False, "p_value": p_value})
+
+    except Exception as e:
+        if verbose:  # Added condition for printing
+            print(f"Warning: Box-Cox transformation failed: {str(e)}")
+        results.update({"data": data, "is_normal": False, "p_value": p_value})
+
+    return results
+
+# Read and preprocess tissue data
+tissue_df = pd.read_excel("D:/BGI Project by Grace/Predict Liver Contribution/Datasets/440samples-nature.xlsx")
+tissue_df = tissue_df[["#ID", "Liver-Hep"]]
+
+# Visualize Liver-Hep distribution
+plt.figure(figsize=(8, 6))
+sns.kdeplot(tissue_df["Liver-Hep"])
+plt.title("Distribution of Liver Hepatocyte Measurements")
+plt.xlabel("Liver-Hep Value")
+plt.ylabel("Density")
+plt.show()
+
+# Filter tissue measurements to biologically relevant range
+tissue_df = tissue_df.loc[
+    (tissue_df["Liver-Hep"] > 0.0) & (tissue_df["Liver-Hep"] < 0.20)
+]
+
+target_transformation_results = check_and_transform_normality(
+    tissue_df["Liver-Hep"],
+    column_name="Liver-Hep",
+    alpha=0.05,
+    apply_iqr=False,
+    iqr_multiplier=1.5,
+    plot=True,
+)
+
+output:
+Initial Shapiro-Wilk test results:
+Statistic: 0.7381
+P-value: 0.0000
+
+Shapiro-Wilk test results after Box-Cox transformation:
+Statistic: 0.9563
+P-value: 0.0000
+Lambda parameter: -24.3621
+
+Now,the distribution is normal. We can continue.
+
+for key, value in target_transformation_results.items():
+    if key != "data":
+        print(key, value)
+
+lambda -24.36205579514058
+is_normal False
+p_value 3.838564742937037e-10
+removed_outliers []
+
+target_transformation_results["range"] = [
+    tissue_df["Liver-Hep"].min(),
+    tissue_df["Liver-Hep"].max(),
+]
+
+joblib.dump(
+    target_transformation_results,
+    "D:/BGI Project by Grace/Predict Liver Contribution/Datasets/target_transformation_results.pkl",
+)  # for further modeling
+
+tissue_df["Liver-Hep_transformed"] = target_transformation_results["data"]
+target_column = "Liver-Hep_transformed"
+
+# Read and preprocess coverage data
+coverage_df = pd.read_csv("D:/BGI Project by Grace/Predict Liver Contribution/Datasets/nat_pop.std_TSS_cov.csv").drop(
+    ["Gene symbol"], axis=1
+)
+coverage_df = coverage_df.loc[coverage_df["Tissue"] == "Liver"]
+
+coverage_df["Tissue"] = (
+    coverage_df["Tissue"]
+    + "_"
+    + coverage_df["TSS"].str.split("_").str[0]
+    + "_"
+    + coverage_df["TSS"].str.split("_").str[1]
+)
+coverage_df.drop(["TSS"], axis=1, inplace=True)
+coverage_df.columns = coverage_df.columns.str.replace("-4", "")
+
+coverage_df
+
+# Transform coverage data to long format and calculate statistics
+melted_df = coverage_df.melt(id_vars=["Tissue"], var_name="#ID", value_name="value")
+
+coverage_transformed_df = melted_df.pivot_table(
+    index="#ID", columns="Tissue", values="value", aggfunc=["mean", "count"]
+).reset_index()
+
+coverage_transformed_df.columns = [
+    value[0] if not value[1] else value[1] if value[0] == "mean" else value
+    for value in list(coverage_transformed_df)
+]
+
+for column in list(coverage_transformed_df):
+    if column != "#ID":
+        coverage_transformed_df[column] = 50 - coverage_transformed_df[column]
+
+coverage_transformed_df
+
+### Dropping columns with count < MIN_COUNT_THRESHOLD
+
+count_columns = [
+    column
+    for column in list(coverage_transformed_df)
+    if isinstance(column, tuple) and column[0] == "count"
+]
+
+types_to_drop = []
+for count_column in count_columns:
+    tissue = count_column[1]  # Get tissue name from count column tuple
+    if coverage_transformed_df[count_column].max() < MIN_COUNT_THRESHOLD:
+        types_to_drop.append(tissue)
+
+coverage_transformed_df = coverage_transformed_df.drop(
+    types_to_drop + count_columns, axis=1
+)
+
+coverage_transformed_df
+
+# Merge datasets
+merged_df = pd.merge(coverage_transformed_df, tissue_df, on="#ID", how="inner")
+
+merged_df
+
+joblib.dump(
+    merged_df.drop(["#ID", "Liver-Hep"], axis=1), "D:/BGI Project by Grace/Predict Liver Contribution/Datasets/merged_df.pkl"
+)  # for further modeling
+
+# Analyze random sample of columns for normality
+coverage_list = list(coverage_transformed_df.drop(["#ID"], axis=1))
+sampled_columns = random.sample(coverage_list, min(8, len(coverage_list)))
+
+for column in sampled_columns:
+    results = check_and_transform_normality(
+        data=coverage_transformed_df[column],
+        column_name=column,
+        apply_iqr=False,  # Keeping consistent with original code
+    )
+    # Note: The function will automatically handle plotting and printing test results
+
+    print("\n" + "=" * 128 + "\n")
+
+output:
+Initial Shapiro-Wilk test results:
+Statistic: 0.9917
+P-value: 0.0103
+
+Shapiro-Wilk test results after Box-Cox transformation:
+Statistic: 0.9932
+P-value: 0.0336
+Lambda parameter: 0.4834
+
+Initial Shapiro-Wilk test results:
+Statistic: 0.9979
+P-value: 0.8435
+
+Initial Shapiro-Wilk test results:
+Statistic: 0.9744
+P-value: 0.0000
+
+Shapiro-Wilk test results after Box-Cox transformation:
+Statistic: 0.9788
+P-value: 0.0000
+Lambda parameter: 0.2690
+
+Initial Shapiro-Wilk test results:
+Statistic: 0.9970
+P-value: 0.5504
+
+Initial Shapiro-Wilk test results:
+Statistic: 0.9962
+P-value: 0.3353
+
+Initial Shapiro-Wilk test results:
+Statistic: 0.9937
+P-value: 0.0482
+
+Shapiro-Wilk test results after Box-Cox transformation:
+Statistic: 0.9954
+P-value: 0.1852
+Lambda parameter: 0.8083
+
+Initial Shapiro-Wilk test results:
+Statistic: 0.9954
+P-value: 0.1880
+
+# Perform correlation analysis
+results = []
+for coverage_column in coverage_list:
+    # Create temporary dataframe with required columns
+    temp_df = merged_df[
+        [
+            "Liver-Hep",
+            target_column,
+            coverage_column,
+        ]
+    ].copy()
+
+    if len(temp_df) < MIN_SAMPLES_THRESHOLD:
+        continue
+
+    # Apply normality check and transformation to coverage column
+    normality_results = check_and_transform_normality(
+        data=temp_df[coverage_column],
+        column_name=coverage_column,
+        apply_iqr=True,  # This will handle the outlier removal
+        iqr_multiplier=1.5,
+        plot=False,  # We'll only wplot if correlation is significant
+        verbose=False,
+    )
+
+    # Apply the same filtering to the entire dataframe using removed_outliers indices
+    if len(normality_results["removed_outliers"]) > 0:
+        temp_df = temp_df.drop(normality_results["removed_outliers"])
+
+    # Check if we have enough samples after IQR filtering
+    if len(temp_df) < MIN_SAMPLES_THRESHOLD:
+        continue
+
+    # Store original values for plotting
+    original_values = temp_df[coverage_column].copy()
+
+    # Calculate correlation using either transformed or original data
+    correlation, p_value = pearsonr(temp_df[target_column], normality_results["data"])
+
+    # Plot if correlation exceeds threshold
+    if correlation > CORRELATION_THRESHOLD:
+        plt.figure(figsize=(8, 6))
+        plt.scatter(original_values, temp_df["Liver-Hep"], s=4, alpha=0.75)
+        plt.xlabel(f"{coverage_column} (original values)")
+        plt.ylabel("Liver-Hep")
+        plt.title(f"Correlation Plot (r = {correlation:.4f}, n = {len(temp_df)})")
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.show()
+
+    results.append(("Liver-Hep", coverage_column, correlation, np.round(p_value, 3)))
+
+from sklearn.linear_model import LinearRegression
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.stats import pearsonr
+
+results = []
+for coverage_column in coverage_list:
+    # Create temporary dataframe with required columns
+    temp_df = merged_df[
+        [
+            "Liver-Hep",
+            target_column,
+            coverage_column,
+        ]
+    ].copy()
+
+    if len(temp_df) < MIN_SAMPLES_THRESHOLD:
+        continue
+
+    # Apply normality check and transformation to coverage column
+    normality_results = check_and_transform_normality(
+        data=temp_df[coverage_column],
+        column_name=coverage_column,
+        apply_iqr=True,  # This will handle the outlier removal
+        iqr_multiplier=1.5,
+        plot=False,  # We'll only plot if correlation is significant
+        verbose=False,
+    )
+
+    # Apply the same filtering to the entire dataframe using removed_outliers indices
+    if len(normality_results["removed_outliers"]) > 0:
+        temp_df = temp_df.drop(normality_results["removed_outliers"])
+
+    # Check if we have enough samples after IQR filtering
+    if len(temp_df) < MIN_SAMPLES_THRESHOLD:
+        continue
+
+    # Store original values for plotting
+    original_values = temp_df[coverage_column].copy()
+
+    # Calculate correlation using either transformed or original data
+    correlation, p_value = pearsonr(temp_df[target_column], normality_results["data"])
+
+    # Plot if correlation exceeds threshold
+    if correlation > CORRELATION_THRESHOLD:
+        # Linear Regression to fit a line
+        reg = LinearRegression().fit(temp_df[coverage_column].values.reshape(-1, 1), temp_df["Liver-Hep"].values)
+        y_pred = reg.predict(temp_df[coverage_column].values.reshape(-1, 1))
+
+        # Create scatter plot
+        plt.figure(figsize=(8, 6))
+        plt.scatter(original_values, temp_df["Liver-Hep"], s=4, alpha=0.75, label="Data points")
+        plt.plot(original_values, y_pred, color="red", linewidth=2, label="Linear fit")
+        plt.xlabel(f"{coverage_column} (original values)")
+        plt.ylabel("Liver-Hep")
+        plt.title(f"Correlation Plot (r = {correlation:.4f}, n = {len(temp_df)})")
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.show()
+
+    results.append(("Liver-Hep", coverage_column, correlation, np.round(p_value, 3)))
+
+# Display sorted correlation results
+results_df = pd.DataFrame(
+    results, columns=["Target", "Coverage", "Correlation", "P_Value"]
+)
+print("\nCorrelation Analysis Results (sorted by correlation strength):")
+print(results_df.sort_values("Correlation", ascending=False).to_string(index=False))
+
+jelaskan secara spesifik mengenai implementasi setiap kode diatas? Tujuan implementasi kode diatas itu untuk apa? kemudian bagaimana konsep setiap perhitungan diatas? jelaskan secara detail dan spesifik
